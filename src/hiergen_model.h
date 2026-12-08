@@ -560,6 +560,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
+    require(!prompt.empty(), "PHOTON HierGen requires a non-empty prompt");
     const int length = static_cast<int>(prompt.size());
     const auto * vocab = llama_model_get_vocab(model);
     const int ordinary_tail = hierarchy.prompt_tail > 0 ? (length < chunk ? length : hierarchy.prompt_tail)
@@ -594,6 +595,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
+    // Only used when the restored prefix and exact tail are both empty.
+    // It is local-only: do not include it again in coarse chunk accounting.
+    llama_token fallback_anchor = LLAMA_TOKEN_NULL;
     const auto apply_parent = [&](bool rollover) {
         local.reset();
         if (!tools.empty()) {
@@ -629,6 +633,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
+    // A reset with no subsequent input cannot supply valid next-token logits.
+    // Preserve one real token only in that degenerate case, separately from the
+    // logical tail so normal rollover boundaries remain unchanged.
+    const auto restore_tail = [&](const std::vector<llama_token> & current, llama_token last_token) {
+        fallback_anchor = LLAMA_TOKEN_NULL;
+        if (!current.empty()) {
+            local.append(current.data(), current.size());
+        }
+        if (local.position == 0) {
+            require(last_token != LLAMA_TOKEN_NULL, "PHOTON empty local context");
+            fallback_anchor = last_token;
+            local.step(fallback_anchor);
+        }
+    };
+
     std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
     for (int offset = 0, i = 0; offset < archive; ++i) {
@@ -647,9 +666,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // original token embeddings. Later chunks receive only P(prefix) and
     // their own tokens, including during generation.
     std::vector<llama_token> current(prompt.begin() + archive, prompt.end());
-    if (!current.empty()) {
-        local.append(current.data(), current.size());
-    }
+    restore_tail(current, prompt.back());
     local.synchronize();
     const auto prefilled = Clock::now();
     std::vector<llama_token> tokens;
@@ -693,13 +710,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
+                const auto last_archived = current[consumed - 1];
                 coarse.step(hierarchy.summarize(weights, current.data(), consumed));
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
+                restore_tail(current, last_archived);
             } else {
                 local.step(token);
             }
@@ -739,14 +755,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
+                const auto last_archived = current[consumed - 1];
                 coarse.step(hierarchy.summarize(weights, current.data(), consumed));
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
                 apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
+                restore_tail(current, last_archived);
                 local_peak = std::max(local_peak, static_cast<int>(local.position));
                 token = sample_next();
                 pending_hidden = local.hidden();
@@ -855,6 +870,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                         apply_parent(has_rolled_over);
                     } else {
                         local.reset();
+                    }
+                    // The anchor was part of the local state before speculation.
+                    // Restore it before replaying accepted tokens after a failed truncate.
+                    if (fallback_anchor != LLAMA_TOKEN_NULL) {
+                        local.step(fallback_anchor);
                     }
                     if (!current.empty()) {
                         local.append(current.data(), static_cast<int>(current.size()));
