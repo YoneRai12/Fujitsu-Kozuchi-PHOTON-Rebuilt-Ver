@@ -194,12 +194,12 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
 
 def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
     draft_h=hierarchy.predict_mtp(h,e)
-    draft_logits=project_output_logits(model,draft_h)
-    with torch.no_grad():
-        teacher_logits=project_output_logits(model,target_h)
+    # The output head acts independently on each row. Select valid states
+    # before projection to avoid materializing vocabulary-sized padded rows.
     valid=mask.reshape(-1)
-    d_flat=draft_logits.reshape(-1,draft_logits.shape[-1])[valid]
-    t_flat=teacher_logits.reshape(-1,teacher_logits.shape[-1])[valid]
+    d_flat=project_output_logits(model,draft_h.reshape(-1,draft_h.shape[-1])[valid])
+    with torch.no_grad():
+        t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
     kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")
