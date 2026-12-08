@@ -26,10 +26,22 @@ def measure(worker, inputs, budget):
     # llama.cpp reports each scheduler's actual buffer size at destruction.
     sizes = re.findall(r"^~llama_context:\s+CPU compute buffer size (?:is|of)\s+([\d.]+) MiB",
                        run.stderr, re.MULTILINE)
-    if len(sizes) != 2:
-        raise ValueError("expected CPU compute buffer sizes for both HierGen sessions")
     result = json.loads(run.stdout)
-    return {k: v for k, v in result.items() if not k.endswith("_seconds")}, sum(map(float, sizes))
+    # Older workers always allocate both sessions; newer workers explicitly
+    # report whether the coarse session was needed. Check the exact count.
+    allocated = result.get("coarse_session_allocated", True)
+    if not isinstance(allocated, bool):
+        raise ValueError("invalid coarse session allocation telemetry")
+    if "coarse_session_allocated" in result or "coarse_evaluated_positions" in result:
+        evaluated = result.get("coarse_evaluated_positions")
+        if ("coarse_session_allocated" not in result or type(evaluated) is not int or
+                evaluated != (result["global_positions"] if allocated else 0)):
+            raise ValueError("inconsistent coarse session telemetry")
+    expected = 2 if allocated else 1
+    if len(sizes) != expected:
+        raise ValueError(f"expected CPU compute buffer sizes for {expected} HierGen sessions")
+    telemetry = {"coarse_session_allocated", "coarse_evaluated_positions"}
+    return {k: v for k, v in result.items() if not k.endswith("_seconds") and k not in telemetry}, sum(map(float, sizes))
 
 
 def main():

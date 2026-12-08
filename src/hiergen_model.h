@@ -575,8 +575,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // Its first archived block then has the same alignment as a fresh prefill.
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
-    // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk), threads, true, 1);
+    // When latent injection is disabled, no coarse hidden state can reach the
+    // local decoder. Keep the logical chunk count without allocating or running
+    // the coarse session. Teacher forcing must retain the calibration path.
+    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
+    int coarse_position = complete;
+    std::unique_ptr<Session> coarse;
+    if (use_latent_prefix) {
+        coarse = std::make_unique<Session>(model,
+            std::max(1, complete + (tail + budget + transition_tail) / chunk), threads, true, 1);
+    }
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
@@ -591,7 +599,6 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
     const int instruction_start = instruction_budget ? recall.last_instruction_start(instruction_budget) : length;
     const auto [user_hdr_begin, user_hdr_end] = recall.user_header_range();
-    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
     const auto apply_parent = [&](bool rollover) {
@@ -599,8 +606,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
         }
-        if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+        if (coarse) {
+            const auto prefix_latents = hierarchy.condition(coarse->hidden());
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
                 [](const std::vector<float> & row) {
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
@@ -629,15 +636,17 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
-    std::vector<std::vector<float>> latents;
-    constexpr int prefill_batch = 128;
-    for (int offset = 0, i = 0; offset < archive; ++i) {
-        const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
-        offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
-            coarse.prefill_latents(latents, i + 1 == complete);
-            latents.clear();
+    if (coarse) {
+        std::vector<std::vector<float>> latents;
+        constexpr int prefill_batch = 128;
+        for (int offset = 0, i = 0; offset < archive; ++i) {
+            const int count = (i == 0 && partial) ? partial : chunk;
+            latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+            offset += count;
+            if (i + 1 == complete || latents.size() == prefill_batch) {
+                coarse->prefill_latents(latents, i + 1 == complete);
+                latents.clear();
+            }
         }
     }
     if (complete > 0) {
@@ -689,11 +698,14 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 break;
             }
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
+            const bool first_transition = coarse_position == 0;
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                if (coarse) {
+                    coarse->step(hierarchy.summarize(weights, current.data(), consumed));
+                }
+                ++coarse_position;
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
@@ -735,11 +747,14 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
         while (!stopped && static_cast<int>(tokens.size()) < budget) {
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
+            const bool first_transition = coarse_position == 0;
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                if (coarse) {
+                    coarse->step(hierarchy.summarize(weights, current.data(), consumed));
+                }
+                ++coarse_position;
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
@@ -851,7 +866,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 pending_hidden = local.hidden(next_hidden_index);
                 const llama_pos keep_pos = pos_before + accepted + 1;
                 if (!local.truncate(keep_pos)) {
-                    if (coarse.position > 0) {
+                    if (coarse_position > 0) {
                         apply_parent(has_rolled_over);
                     } else {
                         local.reset();
@@ -880,13 +895,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
     }
     require(local_peak <= bound, "PHOTON local span exceeded its configured bound");
+    require(!coarse || coarse->position == coarse_position, "PHOTON coarse position mismatch");
     json result = {{"mode", "hiergen"}, {"tokens", tokens}, {"text", detokenize(vocab, tokens)},
             {"prompt_tokens", prompt.size()}, {"stopped", stopped}, {"prefill_chunks", complete},
             {"prefill_seconds", std::chrono::duration<double>(prefilled - before_prefill).count()},
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
-            {"global_positions", coarse.position}, {"max_local_positions", local_peak},
+            // Retain the logical count for existing consumers; report actual
+            // evaluated coarse positions separately when the session is skipped.
+            {"global_positions", coarse_position}, {"max_local_positions", local_peak},
+            {"coarse_evaluated_positions", coarse ? coarse->position : 0},
+            {"coarse_session_allocated", bool(coarse)},
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
             {"active_turn_tokens", turn.prefix.size()}};
     if (use_mtp) {
