@@ -660,6 +660,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int mtp_drafted = 0;
     int mtp_accepted = 0;
     int mtp_verify_batches = 0;
+    double mtp_prediction_seconds = 0.0;
+    double mtp_projection_seconds = 0.0;
+    double mtp_verify_seconds = 0.0;
     auto sampled_first = started, sampled_last = started;
     if (!use_mtp) {
         for (int i = 0; i < budget; ++i) {
@@ -776,9 +779,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
 
+            const auto prediction_started = Clock::now();
             const auto draft_hiddens = hierarchy.predict_mtp(
                 pending_hidden, weights.normalized_embedding(token), k);
+            const auto projection_started = Clock::now();
+            mtp_prediction_seconds += std::chrono::duration<double>(projection_started - prediction_started).count();
             const auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
+            mtp_projection_seconds += std::chrono::duration<double>(Clock::now() - projection_started).count();
             std::vector<llama_token> verify_tokens;
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
@@ -797,7 +804,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             }
 
             const llama_pos pos_before = local.position;
+            const auto verify_started = Clock::now();
             const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            mtp_verify_seconds += std::chrono::duration<double>(Clock::now() - verify_started).count();
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
@@ -893,6 +902,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
         result["mtp_verify_batches"] = mtp_verify_batches;
+        result["mtp_prediction_seconds"] = mtp_prediction_seconds;
+        result["mtp_projection_seconds"] = mtp_projection_seconds;
+        result["mtp_verify_seconds"] = mtp_verify_seconds;
+        result["mtp_projection_backend"] = mtp_drafted > 0 ? weights.projection_backend_name() : "unused";
+        result["mtp_projection_weight_buffer_bytes"] = weights.projection_weight_buffer_bytes();
     }
     if (teacher) result["teacher_nll"] = teacher_nll;
     return result;

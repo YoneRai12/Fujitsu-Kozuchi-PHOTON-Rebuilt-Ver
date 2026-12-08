@@ -179,10 +179,23 @@ public:
     }
 
     ~Weights() {
-        if (out_galloc) ggml_gallocr_free(out_galloc);
-        if (out_buffer) ggml_backend_buffer_free(out_buffer);
-        if (out_ctx) ggml_free(out_ctx);
-        if (out_backend) ggml_backend_free(out_backend);
+        release_output_projection();
+    }
+
+    // Explicit experiment: the output matrix remains a separate allocation.
+    // Do not reach into llama.cpp's private model tensor structures.
+    void set_projection_device(ggml_backend_dev_t device) {
+        require(device != nullptr && out_backend == nullptr,
+                "MTP projection device must be selected before allocation");
+        projection_device = device;
+    }
+
+    const char * projection_backend_name() const {
+        return out_backend ? ggml_backend_dev_name(ggml_backend_get_device(out_backend)) : "unused";
+    }
+
+    size_t projection_weight_buffer_bytes() const {
+        return out_buffer ? ggml_backend_buffer_get_size(out_buffer) : 0;
     }
 
     std::vector<std::vector<float>> project_logits(const std::vector<float> & hiddens,
@@ -202,8 +215,16 @@ public:
         ggml_tensor * input = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, width, count);
         ggml_set_input(input);
         ggml_tensor * logits = ggml_mul_mat(gctx.get(), out_weight, input);
+        if (projection_device) {
+            require(ggml_backend_supports_op(out_backend, logits),
+                    "CUDA backend does not support this MTP output matrix");
+        }
         if (out_bias) {
             logits = ggml_add(gctx.get(), logits, out_bias);
+            if (projection_device) {
+                require(ggml_backend_supports_op(out_backend, logits),
+                        "CUDA backend does not support this MTP output bias");
+            }
         }
         ggml_set_output(logits);
         ggml_cgraph * graph = ggml_new_graph(gctx.get());
@@ -231,10 +252,37 @@ public:
     json identity;
 
 private:
+    void release_output_projection() noexcept {
+        if (out_galloc) ggml_gallocr_free(out_galloc);
+        if (out_buffer) ggml_backend_buffer_free(out_buffer);
+        if (out_ctx) ggml_free(out_ctx);
+        if (out_backend) ggml_backend_free(out_backend);
+        out_galloc = nullptr;
+        out_buffer = nullptr;
+        out_ctx = nullptr;
+        out_backend = nullptr;
+        out_weight = nullptr;
+        out_bias = nullptr;
+        out_set_n_threads = nullptr;
+        out_rows = 0;
+        out_threads = 0;
+    }
+
     void ensure_output_projection() {
         if (out_weight) {
             return;
         }
+        try {
+            initialize_output_projection();
+        } catch (...) {
+            // A partially initialized output tensor must not be mistaken for
+            // a usable projection on the next request.
+            release_output_projection();
+            throw;
+        }
+    }
+
+    void initialize_output_projection() {
         std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
             gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
         require(bool(header), "could not read GGUF metadata for MTP output projection");
@@ -270,13 +318,24 @@ private:
                     "output bias tensor extends beyond GGUF");
         }
 
-        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        require(dev != nullptr, "CPU ggml backend unavailable for MTP output projection");
+        ggml_backend_dev_t dev = projection_device ? projection_device
+            : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        require(dev != nullptr, "ggml backend unavailable for MTP output projection");
+        if (projection_device) {
+            size_t free_bytes = 0, total_bytes = 0;
+            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+            // Lower bound only: alignment, backend context and graph scratch
+            // may need additional memory. Allocation failures still propagate.
+            require(w_bytes <= free_bytes && bias_bytes <= free_bytes - w_bytes,
+                    "insufficient CUDA memory for separate MTP output weights");
+        }
         out_backend = ggml_backend_dev_init(dev, nullptr);
-        require(out_backend != nullptr, "could not initialize CPU ggml backend for MTP");
-        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
-            out_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+        require(out_backend != nullptr, "could not initialize MTP projection backend");
+        if (!projection_device) {
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+                out_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+            }
         }
         out_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(out_backend));
         require(out_galloc != nullptr, "could not initialize MTP graph allocator");
@@ -319,6 +378,7 @@ private:
     size_t offset = 0;
     size_t row_bytes = 0;
     ggml_type embedding_type{};
+    ggml_backend_dev_t projection_device = nullptr;
     ggml_backend_t out_backend = nullptr;
     ggml_backend_set_n_threads_t out_set_n_threads = nullptr;
     ggml_gallocr_t out_galloc = nullptr;
@@ -334,6 +394,7 @@ using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
 
 struct GpuOptions {
     bool gpu = false;
+    bool mtp_projection_cuda = false;
     int gpu_layers = -1;
     int main_gpu = 0;
     llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER;
@@ -2115,6 +2176,14 @@ public:
                 learned = std::make_unique<LearnedHierarchy>(path, weights.width, description);
             }
         }
+        if (options.mtp_projection_cuda) {
+            require(learned && learned->has_mtp(),
+                    "--mtp-projection cuda requires an MTP-enabled learned hierarchy");
+            const auto devices = cuda_devices();
+            require(devices.size() == 1,
+                    "--mtp-projection cuda requires exactly one visible CUDA device");
+            weights.set_projection_device(devices.front());
+        }
     }
 
     bool portable_mode() const { return manifest.at("format") == portable_format; }
@@ -2840,6 +2909,9 @@ static GpuOptions gpu_options(bool gpu, int argc, char ** argv, int first) {
         } else if (name == "--tensor-split") {
             options.tensor_split = tensor_split_argument(value);
             options.tensor_split_set = true;
+        } else if (name == "--mtp-projection") {
+            require(std::string(value) == "cuda", "--mtp-projection only supports cuda");
+            options.mtp_projection_cuda = true;
         } else {
             require(false, "unknown GPU option");
         }
@@ -2847,6 +2919,8 @@ static GpuOptions gpu_options(bool gpu, int argc, char ** argv, int first) {
     require(gpu || (options.gpu_layers == -1 && options.split_mode == LLAMA_SPLIT_MODE_LAYER &&
                         options.main_gpu == 0 && !options.tensor_split_set),
             "GPU options require a GPU device");
+    require(!options.mtp_projection_cuda || (gpu && !any_gpu && options.gpu_layers != 0),
+            "--mtp-projection cuda requires --device cuda and nonzero GPU layers");
     return options;
 }
 

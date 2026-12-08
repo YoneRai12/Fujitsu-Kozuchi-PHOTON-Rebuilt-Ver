@@ -12,6 +12,8 @@ def add_arguments(parser):
                         help="GPU used when --split-mode none (default: 0)")
     parser.add_argument("--tensor-split",
                         help="Comma-separated GPU weights (advanced; default: automatic)")
+    parser.add_argument("--mtp-projection",choices=("cuda",),
+                        help="Experimental: project MTP drafts on one visible CUDA GPU (default: CPU; duplicates output weights)")
 
 
 def arguments(args):
@@ -24,12 +26,16 @@ def arguments(args):
         options+=["--main-gpu",str(args.main_gpu)]
     if args.tensor_split is not None:
         options+=["--tensor-split",args.tensor_split]
+    if getattr(args,"mtp_projection",None) is not None:
+        options+=["--mtp-projection",args.mtp_projection]
     return options
 
 
 def require_gpu(parser,args):
     if args.device not in ("cuda","gpu") and arguments(args):
         parser.error("GPU options require --device cuda or --device gpu")
+    if getattr(args,"mtp_projection",None) is not None and (args.device != "cuda" or args.gpu_layers == 0):
+        parser.error("--mtp-projection cuda requires --device cuda and nonzero GPU layers")
     if args.gpu_layers is not None and not -1 <= args.gpu_layers <= 1000:
         parser.error("--gpu-layers must be between -1 and 1000")
     if args.main_gpu is not None and args.main_gpu < 0:
