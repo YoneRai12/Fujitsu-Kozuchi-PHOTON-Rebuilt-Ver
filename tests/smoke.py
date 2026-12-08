@@ -170,6 +170,16 @@ def cmd(*args,input=None,success=True):
     return p
 
 
+# Keep GGUFReader and tensor views out of the temporary-directory cleanup scope.
+def check_merged_source(source, cache):
+    merged=GGUFReader(next(cache.glob("*/base.gguf")))
+    original_tensors={tensor.name:tensor for tensor in GGUFReader(source).tensors}
+    assert len(merged.tensors)==len(original_tensors) and merged.get_field("split.count") is None
+    for tensor in merged.tensors:
+        original=original_tensors[tensor.name]
+        assert tensor.tensor_type==original.tensor_type and np.array_equal(tensor.data, original.data)
+
+
 def main():
     test_gpu_arguments()
     test_devices_command()
@@ -267,12 +277,7 @@ def main():
         result=json.loads(cmd("run",packed,"--bundle-cache",cache,"--max-tokens","4",
                               input="Read the inventory and confirm the package code. "*16).stdout)
         assert result["mode"]=="hiergen" and result["prefill_chunks"]>1 and result["tokens"]
-        merged=GGUFReader(next(cache.glob("*/base.gguf")))
-        original_tensors={tensor.name:tensor for tensor in GGUFReader(source).tensors}
-        assert len(merged.tensors)==len(original_tensors) and merged.get_field("split.count") is None
-        for tensor in merged.tensors:
-            original=original_tensors[tensor.name]
-            assert tensor.tensor_type==original.tensor_type and np.array_equal(tensor.data, original.data)
+        check_merged_source(source,cache)
         with packed.open("rb") as stream:
             native_runtime=inspect(stream)[0]["runtime"]
         assert native_runtime["calibration"]["backend"]=="native"

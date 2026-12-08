@@ -411,6 +411,7 @@ def test_torch_mtp_calibration_if_available():
         default_sidecar = GGUFReader(next(default_cache.glob("*/hierarchy.gguf")))
         assert default_sidecar.get_field("photon.mtp_steps") is None
         assert not any(t.name.startswith("photon.mtp_") for t in default_sidecar.tensors)
+        del default_sidecar  # Release the GGUF mapping before temporary-directory cleanup.
 
         # Train a real MTP bundle with --mtp-steps 2 via calibrate.py
         mtp_bundle = case / "trained_mtp.photon"
@@ -440,6 +441,7 @@ def test_torch_mtp_calibration_if_available():
         tensor_shapes = {t.name: tuple(t.shape) for t in reader.tensors}
         assert tensor_shapes["photon.mtp_down"] == (64, 8)
         assert tensor_shapes["photon.mtp_up"] == (8, 64)
+        del reader  # Only scalar metadata and shape tuples are needed below.
 
         # Strip MTP tensors to form the exact matched non-MTP baseline bundle
         stripped_sidecar = case / "stripped_sidecar.gguf"
